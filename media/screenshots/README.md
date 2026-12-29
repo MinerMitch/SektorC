@@ -29,3 +29,15 @@ Die Bilder sind In-Engine-Screenshots aus Unreal Engine 5.9.
 ## 07 Salzstraße mit Fensterrahmen
 
 ![Salzstraße mit Fensterrahmen](07_salzstrasse_fensterrahmen.jpg)
+
+## 08 Salzstraße im neuen Noir-Look mit Nebel
+
+![Salzstraße im neuen Noir-Look mit Nebel](08_noir_salzstrasse.png)
+
+## 09 Übersicht: Gebäude verschwinden im Dunst
+
+![Übersicht: Gebäude verschwinden im Dunst](09_noir_uebersicht.png)
+
+## 10 Nachtszene am Schloßberg
+
+![Nachtszene am Schloßberg](10_noir_nacht.png)
