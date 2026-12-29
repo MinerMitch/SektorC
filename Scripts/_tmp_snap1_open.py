@@ -1,0 +1,12 @@
+import unreal
+LES = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+UES = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+tgt = unreal.Vector(7964.0, -9560.0, 1420.0)
+cam = unreal.Vector(7964.0 + 1450.0, -9560.0 + 350.0, 1520.0)
+rot = unreal.MathLibrary.find_look_at_rotation(cam, tgt)
+UES.set_level_viewport_camera_info(cam, rot)
+LES.editor_set_viewport_realtime(True)
+LES.editor_invalidate_viewports()
+unreal.AutomationLibrary.take_high_res_screenshot(1280, 720, r"D:SektorCScreenshotsschlossberg_mauern_zaeune_open.png")
+LES.editor_invalidate_viewports()
+print("SNAP_OPEN_TRIGGERED")

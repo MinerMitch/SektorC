@@ -1,0 +1,638 @@
+#include "SektorCDayNightManager.h"
+
+#include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SceneComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/Engine.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "Engine/SkyLight.h"
+#include "Engine/StaticMesh.h"
+#include "EngineUtils.h"
+#include "GameFramework/PlayerController.h"
+#include "InputCoreTypes.h"
+#include "Kismet/KismetMaterialLibrary.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+
+ASektorCDayNightManager::ASektorCDayNightManager()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = true;
+
+	SceneRoot = CreateDefaultSubobject<USceneComponent>(TEXT("SceneRoot"));
+	SetRootComponent(SceneRoot);
+
+	// Dedicated non-atmosphere directional light for silvery winter moonlight
+	MoonLightComponent = CreateDefaultSubobject<UDirectionalLightComponent>(TEXT("MoonLightComponent"));
+	MoonLightComponent->SetupAttachment(SceneRoot);
+	MoonLightComponent->SetMobility(EComponentMobility::Movable);
+	MoonLightComponent->SetAtmosphereSunLight(false);
+	MoonLightComponent->SetIntensity(0.0f);
+	MoonLightComponent->SetLightColor(MoonLightColor);
+	MoonLightComponent->SetCastShadows(true);
+	MoonLightComponent->bUseTemperature = false;
+	MoonLightComponent->SetVisibility(false);
+}
+
+void ASektorCDayNightManager::OnConstruction(const FTransform& Transform)
+{
+	Super::OnConstruction(Transform);
+
+	DiscoverSceneActors();
+	EnsureMPC();
+	ApplyLightingForCurrentTime();
+}
+
+void ASektorCDayNightManager::BeginPlay()
+{
+	Super::BeginPlay();
+
+	TimeOfDayHours = FMath::Fmod(FMath::Max(0.0f, StartTimeHours), 24.0f);
+
+	DiscoverSceneActors();
+	EnsureMPC();
+	LoadLampPositionsIfEmpty();
+	InitializeLampLightPool();
+	ApplyLightingForCurrentTime();
+
+	UE_LOG(LogTemp, Log, TEXT("[SektorCDayNightManager] Started at %.2fh | DayLength=%.1f min | Lamps=%d | Pool=%d"),
+		TimeOfDayHours, DayLengthMinutes, StreetLampPositions.Num(), LampLightPool.Num());
+}
+
+void ASektorCDayNightManager::Tick(float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	HandleDebugInput();
+
+	if (!bPauseCycle && DayLengthMinutes > 0.01f && TimeScaleMultiplier > 0.0f)
+	{
+		const float HoursPerRealSecond = 24.0f / (DayLengthMinutes * 60.0f);
+		TimeOfDayHours += DeltaTime * HoursPerRealSecond * TimeScaleMultiplier;
+		if (TimeOfDayHours >= 24.0f)
+		{
+			TimeOfDayHours = FMath::Fmod(TimeOfDayHours, 24.0f);
+		}
+		else if (TimeOfDayHours < 0.0f)
+		{
+			TimeOfDayHours += 24.0f;
+		}
+	}
+
+	ComputeSunAngles(TimeOfDayHours, CurrentSunElevationDeg, CurrentSunAzimuthDeg);
+	// Smooth ramp from 0.0 at +4 deg sun elevation to 1.0 at -2 deg sun elevation
+	CurrentNightFactor = 1.0f - FMath::SmoothStep(-2.0f, 4.0f, CurrentSunElevationDeg);
+
+	UpdateSunAndMoonLighting();
+	UpdateAtmosphereAndFog();
+	UpdateMPCParameters();
+
+	// Update dynamic lamp pool at ~15 Hz (smooth, negligible CPU cost)
+	LampPoolUpdateAccum += DeltaTime;
+	if (LampPoolUpdateAccum >= 0.065f)
+	{
+		LampPoolUpdateAccum = 0.0f;
+		UpdateLampLightPool();
+	}
+}
+
+void ASektorCDayNightManager::SetTimeOfDay(float NewTimeHours)
+{
+	TimeOfDayHours = FMath::Fmod(NewTimeHours, 24.0f);
+	if (TimeOfDayHours < 0.0f)
+	{
+		TimeOfDayHours += 24.0f;
+	}
+	ApplyLightingForCurrentTime();
+}
+
+void ASektorCDayNightManager::ApplyLightingForCurrentTime()
+{
+	DiscoverSceneActors();
+	EnsureMPC();
+
+	ComputeSunAngles(TimeOfDayHours, CurrentSunElevationDeg, CurrentSunAzimuthDeg);
+	CurrentNightFactor = 1.0f - FMath::SmoothStep(-2.0f, 4.0f, CurrentSunElevationDeg);
+
+	UpdateSunAndMoonLighting();
+	UpdateAtmosphereAndFog();
+	UpdateMPCParameters();
+
+	if (LampLightPool.Num() > 0)
+	{
+		UpdateLampLightPool();
+	}
+}
+
+void ASektorCDayNightManager::ComputeSunAngles(float LocalTimeHours, float& OutElevationDeg, float& OutAzimuthDeg) const
+{
+	// Solar declination (degrees): -23.44 deg around winter solstice (DayOfYear ~ 355)
+	const float DeclAngleDeg = (360.0f / 365.0f) * static_cast<float>(DayOfYear + 10);
+	const float DeclinationDeg = -23.44f * FMath::Cos(FMath::DegreesToRadians(DeclAngleDeg));
+
+	// Equation of time (minutes)
+	const float BDeg = (360.0f / 365.0f) * static_cast<float>(DayOfYear - 81);
+	const float BRad = FMath::DegreesToRadians(BDeg);
+	const float EoTMinutes = 9.87f * FMath::Sin(2.0f * BRad) - 7.53f * FMath::Cos(BRad) - 1.5f * FMath::Sin(BRad);
+
+	// True solar time (hours)
+	const float StandardMeridianDeg = 15.0f * TimeZoneOffsetHours;
+	const float TimeOffsetMinutes = 4.0f * (LongitudeDeg - StandardMeridianDeg) + EoTMinutes;
+	const float SolarTimeHours = LocalTimeHours + (TimeOffsetMinutes / 60.0f);
+
+	// Solar hour angle (degrees): negative before solar noon, positive after solar noon
+	const float HourAngleDeg = 15.0f * (SolarTimeHours - 12.0f);
+
+	const float LatRad = FMath::DegreesToRadians(LatitudeDeg);
+	const float DecRad = FMath::DegreesToRadians(DeclinationDeg);
+	const float HourRad = FMath::DegreesToRadians(HourAngleDeg);
+
+	const float SinElev = FMath::Sin(LatRad) * FMath::Sin(DecRad)
+		+ FMath::Cos(LatRad) * FMath::Cos(DecRad) * FMath::Cos(HourRad);
+	const float ClampedSinElev = FMath::Clamp(SinElev, -1.0f, 1.0f);
+	const float ElevRad = FMath::Asin(ClampedSinElev);
+	OutElevationDeg = FMath::RadiansToDegrees(ElevRad);
+
+	const float CosElev = FMath::Max(0.0001f, FMath::Cos(ElevRad));
+	const float CosLat = FMath::Max(0.0001f, FMath::Cos(LatRad));
+	const float CosAz = FMath::Clamp((FMath::Sin(DecRad) - ClampedSinElev * FMath::Sin(LatRad)) / (CosElev * CosLat), -1.0f, 1.0f);
+	float AzDeg = FMath::RadiansToDegrees(FMath::Acos(CosAz));
+
+	if (HourAngleDeg > 0.0f)
+	{
+		AzDeg = 360.0f - AzDeg;
+	}
+	OutAzimuthDeg = FMath::Fmod(AzDeg + 360.0f, 360.0f);
+}
+
+void ASektorCDayNightManager::DiscoverSceneActors()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	if (!IsValid(SunLight))
+	{
+		ADirectionalLight* FallbackDir = nullptr;
+		for (TActorIterator<ADirectionalLight> It(World); It; ++It)
+		{
+			ADirectionalLight* Candidate = *It;
+			if (!IsValid(Candidate))
+			{
+				continue;
+			}
+			if (!FallbackDir)
+			{
+				FallbackDir = Candidate;
+			}
+			if (UDirectionalLightComponent* DLC = Cast<UDirectionalLightComponent>(Candidate->GetLightComponent()))
+			{
+				if (DLC->bAtmosphereSunLight)
+				{
+					SunLight = Candidate;
+					break;
+				}
+			}
+		}
+		if (!IsValid(SunLight))
+		{
+			SunLight = FallbackDir;
+		}
+	}
+
+	if (!IsValid(SkyLight))
+	{
+		for (TActorIterator<ASkyLight> It(World); It; ++It)
+		{
+			if (IsValid(*It))
+			{
+				SkyLight = *It;
+				break;
+			}
+		}
+	}
+
+	if (!IsValid(HeightFog))
+	{
+		for (TActorIterator<AExponentialHeightFog> It(World); It; ++It)
+		{
+			if (IsValid(*It))
+			{
+				HeightFog = *It;
+				break;
+			}
+		}
+	}
+}
+
+void ASektorCDayNightManager::EnsureMPC()
+{
+	if (!DayNightMPC)
+	{
+		DayNightMPC = LoadObject<UMaterialParameterCollection>(
+			nullptr,
+			TEXT("/Game/SektorC/Materials/MPC_DayNight.MPC_DayNight"));
+	}
+}
+
+void ASektorCDayNightManager::LoadLampPositionsIfEmpty()
+{
+	if (StreetLampPositions.Num() > 0)
+	{
+		return;
+	}
+
+	// Fallback 1: load pre-extracted CSV from Content/SektorC/Data/StreetLampPositions.csv
+	const FString FullCsvPath = FPaths::Combine(FPaths::ProjectContentDir(), LampPositionsCsvRelativePath);
+	FString CsvText;
+	if (FFileHelper::LoadFileToString(CsvText, *FullCsvPath))
+	{
+		TArray<FString> Lines;
+		CsvText.ParseIntoArrayLines(Lines, true);
+		for (const FString& Line : Lines)
+		{
+			if (Line.IsEmpty() || Line.StartsWith(TEXT("#")) || Line.StartsWith(TEXT("x")) || Line.StartsWith(TEXT("X")))
+			{
+				continue;
+			}
+			TArray<FString> Parts;
+			Line.ParseIntoArray(Parts, TEXT(","), true);
+			if (Parts.Num() >= 3)
+			{
+				const float X = FCString::Atof(*Parts[0]);
+				const float Y = FCString::Atof(*Parts[1]);
+				const float Z = FCString::Atof(*Parts[2]);
+				StreetLampPositions.Add(FVector(X, Y, Z));
+			}
+		}
+		if (StreetLampPositions.Num() > 0)
+		{
+			UE_LOG(LogTemp, Log, TEXT("[SektorCDayNightManager] Loaded %d street lamp positions from %s"),
+				StreetLampPositions.Num(), *FullCsvPath);
+			return;
+		}
+	}
+
+	// Fallback 2: discover directly from HISM_SM_Strassenlaterne* actors in the world
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		AActor* Actor = *It;
+		if (!IsValid(Actor))
+		{
+			continue;
+		}
+		TArray<UInstancedStaticMeshComponent*> ISMs;
+		Actor->GetComponents<UInstancedStaticMeshComponent>(ISMs);
+		for (UInstancedStaticMeshComponent* ISM : ISMs)
+		{
+			if (!ISM || !ISM->GetStaticMesh())
+			{
+				continue;
+			}
+			const FString MeshName = ISM->GetStaticMesh()->GetName().ToLower();
+			if (!MeshName.Contains(TEXT("laterne")) && !MeshName.Contains(TEXT("lamp")))
+			{
+				continue;
+			}
+			const FBox BBox = ISM->GetStaticMesh()->GetBoundingBox();
+			const FVector LocalHead(BBox.Max.X * 0.88f, 0.5f * (BBox.Min.Y + BBox.Max.Y), BBox.Max.Z - 22.0f);
+			const int32 Count = ISM->GetInstanceCount();
+			for (int32 i = 0; i < Count; ++i)
+			{
+				FTransform InstanceWorld;
+				if (ISM->GetInstanceTransform(i, InstanceWorld, true))
+				{
+					StreetLampPositions.Add(InstanceWorld.TransformPosition(LocalHead));
+				}
+			}
+		}
+	}
+}
+
+void ASektorCDayNightManager::InitializeLampLightPool()
+{
+	if (LampLightPool.Num() > 0 || MaxActiveLampLights <= 0)
+	{
+		return;
+	}
+
+	LampLightPool.Reserve(MaxActiveLampLights);
+	for (int32 i = 0; i < MaxActiveLampLights; ++i)
+	{
+		const FName CompName(*FString::Printf(TEXT("StreetLampSpot_%02d"), i));
+		USpotLightComponent* Spot = NewObject<USpotLightComponent>(this, CompName);
+		if (!Spot)
+		{
+			continue;
+		}
+		Spot->SetupAttachment(SceneRoot);
+		Spot->SetMobility(EComponentMobility::Movable);
+		Spot->SetIntensityUnits(ELightUnits::Lumens);
+		Spot->SetIntensity(0.0f);
+		Spot->SetAttenuationRadius(LampAttenuationRadiusCm);
+		Spot->SetInnerConeAngle(32.0f);
+		Spot->SetOuterConeAngle(74.0f);
+		Spot->bUseTemperature = true;
+		Spot->SetTemperature(LampColorTemperatureK);
+		Spot->SetLightColor(FLinearColor(1.0f, 0.86f, 0.65f, 1.0f));
+		Spot->SetCastShadows(false);
+		Spot->SetCastVolumetricShadow(false);
+		Spot->SetAffectTranslucentLighting(false);
+		Spot->SetWorldRotation(FRotator(-90.0f, 0.0f, 0.0f));
+		Spot->SetVisibility(false);
+		Spot->RegisterComponent();
+
+		LampLightPool.Add(Spot);
+	}
+}
+
+void ASektorCDayNightManager::UpdateSunAndMoonLighting()
+{
+	// 1) Sun DirectionalLight (stays linked to SkyAtmosphere)
+	if (IsValid(SunLight))
+	{
+		// Light forward vector points OPPOSITE to the direction toward the sun
+		const float SunSkyYaw = NorthYawOffsetDeg + CurrentSunAzimuthDeg;
+		const float LightYaw = FRotator::NormalizeAxis(SunSkyYaw + 180.0f);
+		const float LightPitch = -CurrentSunElevationDeg;
+
+		SunLight->SetActorRotation(FRotator(LightPitch, LightYaw, 0.0f));
+
+		if (UDirectionalLightComponent* SunComp = Cast<UDirectionalLightComponent>(SunLight->GetLightComponent()))
+		{
+			// Smooth intensity curve: 0 below -3 deg, golden low sun at 0..4 deg, crisp winter sun at 16 deg
+			const float HorizonFactor = FMath::SmoothStep(-2.5f, 2.5f, CurrentSunElevationDeg);
+			const float HighSunFactor = FMath::SmoothStep(0.0f, 16.0f, CurrentSunElevationDeg);
+			const float SunIntensity = SunMaxIntensityLux * HorizonFactor * FMath::Lerp(0.22f, 1.0f, HighSunFactor);
+
+			// Realistic winter color temperature: 2800K at horizon -> 5900K at noon
+			const float SunTempK = FMath::Lerp(2800.0f, 5900.0f, FMath::SmoothStep(-1.0f, 14.0f, CurrentSunElevationDeg));
+
+			SunComp->bUseTemperature = true;
+			SunComp->SetTemperature(SunTempK);
+			SunComp->SetIntensity(SunIntensity);
+			SunComp->SetVisibility(SunIntensity > 0.01f);
+		}
+	}
+
+	// 2) Moon DirectionalLight (silvery-blue winter moonlight when sun is below horizon)
+	if (MoonLightComponent)
+	{
+		const float MoonFactor = 1.0f - FMath::SmoothStep(-7.0f, -1.0f, CurrentSunElevationDeg);
+		const float MoonIntensity = MoonMaxIntensityLux * MoonFactor;
+
+		const float MoonAzimuth = FMath::Fmod(CurrentSunAzimuthDeg + 180.0f, 360.0f);
+		const float MoonElevation = FMath::Clamp(-CurrentSunElevationDeg * 0.70f + 16.0f, 16.0f, 46.0f);
+		const float MoonSkyYaw = NorthYawOffsetDeg + MoonAzimuth;
+		const float MoonLightYaw = FRotator::NormalizeAxis(MoonSkyYaw + 180.0f);
+
+		MoonLightComponent->SetWorldRotation(FRotator(-MoonElevation, MoonLightYaw, 0.0f));
+		MoonLightComponent->SetLightColor(MoonLightColor);
+		MoonLightComponent->SetIntensity(MoonIntensity);
+		MoonLightComponent->SetVisibility(MoonIntensity > 0.005f);
+	}
+}
+
+void ASektorCDayNightManager::UpdateAtmosphereAndFog()
+{
+	// SkyLight smooth day/twilight/night intensity
+	if (IsValid(SkyLight))
+	{
+		if (USkyLightComponent* SkyComp = SkyLight->GetLightComponent())
+		{
+			const float DayFactor = FMath::SmoothStep(-6.0f, 8.0f, CurrentSunElevationDeg);
+			const float TargetSkyIntensity = FMath::Lerp(SkyLightNightIntensity, SkyLightDayIntensity, DayFactor);
+			SkyComp->SetIntensity(TargetSkyIntensity);
+		}
+	}
+
+	// ExponentialHeightFog smooth winter day haze -> warm twilight -> deep Noir night blue
+	if (IsValid(HeightFog))
+	{
+		if (UExponentialHeightFogComponent* FogComp = HeightFog->GetComponent())
+		{
+			const FLinearColor DayFog(0.56f, 0.72f, 0.94f, 1.0f);
+			const FLinearColor DuskFog(0.46f, 0.34f, 0.40f, 1.0f);
+			const FLinearColor NightFog(0.032f, 0.052f, 0.105f, 1.0f);
+
+			FLinearColor TargetFog;
+			if (CurrentSunElevationDeg >= 0.0f)
+			{
+				const float T = FMath::SmoothStep(0.0f, 10.0f, CurrentSunElevationDeg);
+				TargetFog = FMath::Lerp(DuskFog, DayFog, T);
+			}
+			else
+			{
+				const float T = FMath::SmoothStep(-9.0f, 0.0f, CurrentSunElevationDeg);
+				TargetFog = FMath::Lerp(NightFog, DuskFog, T);
+			}
+
+			FogComp->SetFogInscatteringColor(TargetFog);
+		}
+	}
+}
+
+void ASektorCDayNightManager::UpdateMPCParameters()
+{
+	UWorld* World = GetWorld();
+	if (!World || !DayNightMPC)
+	{
+		return;
+	}
+
+	UKismetMaterialLibrary::SetScalarParameterValue(World, DayNightMPC, TEXT("NightFactor"), CurrentNightFactor);
+	UKismetMaterialLibrary::SetScalarParameterValue(World, DayNightMPC, TEXT("LampEmissiveStrength"), LampEmissiveStrength);
+	UKismetMaterialLibrary::SetVectorParameterValue(World, DayNightMPC, TEXT("LampEmissiveColor"), LampEmissiveColor);
+}
+
+void ASektorCDayNightManager::UpdateLampLightPool()
+{
+	if (LampLightPool.Num() == 0)
+	{
+		ActivePoolLightCount = 0;
+		return;
+	}
+
+	// Daytime: all pooled dynamic lights completely off (0 GPU cost)
+	if (CurrentNightFactor <= 0.01f || StreetLampPositions.Num() == 0)
+	{
+		for (USpotLightComponent* Spot : LampLightPool)
+		{
+			if (Spot && Spot->IsVisible())
+			{
+				Spot->SetIntensity(0.0f);
+				Spot->SetVisibility(false);
+			}
+		}
+		ActivePoolLightCount = 0;
+		return;
+	}
+
+	// Determine viewer location (camera preferred, fallback to pawn)
+	FVector ViewerLoc = FVector::ZeroVector;
+	bool bHasViewer = false;
+	if (UWorld* World = GetWorld())
+	{
+		if (APlayerController* PC = World->GetFirstPlayerController())
+		{
+			if (PC->PlayerCameraManager)
+			{
+				ViewerLoc = PC->PlayerCameraManager->GetCameraLocation();
+				bHasViewer = true;
+			}
+			else if (APawn* Pawn = PC->GetPawn())
+			{
+				ViewerLoc = Pawn->GetActorLocation();
+				bHasViewer = true;
+			}
+		}
+	}
+	if (!bHasViewer)
+	{
+		ViewerLoc = GetActorLocation();
+	}
+
+	const float MaxDistSq = MaxLampLightDistanceCm * MaxLampLightDistanceCm;
+	struct FLampCandidate
+	{
+		int32 Index;
+		float DistSq;
+	};
+	TArray<FLampCandidate> Candidates;
+	Candidates.Reserve(48);
+
+	for (int32 i = 0; i < StreetLampPositions.Num(); ++i)
+	{
+		const float DistSq = FVector::DistSquared(ViewerLoc, StreetLampPositions[i]);
+		if (DistSq <= MaxDistSq)
+		{
+			Candidates.Add({ i, DistSq });
+		}
+	}
+
+	Candidates.Sort([](const FLampCandidate& A, const FLampCandidate& B)
+	{
+		return A.DistSq < B.DistSq;
+	});
+
+	const int32 NumToActivate = FMath::Min(Candidates.Num(), LampLightPool.Num());
+	int32 ActuallyVisible = 0;
+
+	for (int32 PoolIdx = 0; PoolIdx < LampLightPool.Num(); ++PoolIdx)
+	{
+		USpotLightComponent* Spot = LampLightPool[PoolIdx];
+		if (!Spot)
+		{
+			continue;
+		}
+
+		if (PoolIdx < NumToActivate)
+		{
+			const FVector& LampPos = StreetLampPositions[Candidates[PoolIdx].Index];
+			const float Dist = FMath::Sqrt(Candidates[PoolIdx].DistSq);
+
+			// Smooth fade-out at outer edge of pool radius so lights never pop
+			const float DistFade = 1.0f - FMath::SmoothStep(LampFadeStartDistanceCm, MaxLampLightDistanceCm, Dist);
+
+			// Per-lamp deterministic stagger during twilight (0.0 .. 0.25)
+			const float Stagger = ComputeLampTurnOnOffset(LampPos);
+			const float LocalNight = FMath::Clamp((CurrentNightFactor - Stagger) / 0.75f, 0.0f, 1.0f);
+
+			const float FinalIntensity = LampLightIntensityLumens * LocalNight * DistFade;
+			if (FinalIntensity > 10.0f)
+			{
+				Spot->SetWorldLocation(LampPos);
+				Spot->SetIntensity(FinalIntensity);
+				Spot->SetCastShadows(PoolIdx < NearestShadowLampCount);
+				if (!Spot->IsVisible())
+				{
+					Spot->SetVisibility(true);
+				}
+				++ActuallyVisible;
+				continue;
+			}
+		}
+
+		if (Spot->IsVisible())
+		{
+			Spot->SetIntensity(0.0f);
+			Spot->SetVisibility(false);
+		}
+	}
+
+	ActivePoolLightCount = ActuallyVisible;
+}
+
+void ASektorCDayNightManager::HandleDebugInput()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	APlayerController* PC = World->GetFirstPlayerController();
+	if (!PC)
+	{
+		return;
+	}
+
+	// F6: cycle time-lapse speed (1x -> 30x -> 120x)
+	if (PC->WasInputKeyJustPressed(EKeys::F6))
+	{
+		static const float SpeedPresets[3] = { 1.0f, 30.0f, 120.0f };
+		SpeedPresetIndex = (SpeedPresetIndex + 1) % 3;
+		TimeScaleMultiplier = SpeedPresets[SpeedPresetIndex];
+		ShowTimeFeedback(TEXT("Zeitraffer"), FColor::Cyan);
+	}
+
+	// F7: jump through iconic Chemnitz winter times of day
+	if (PC->WasInputKeyJustPressed(EKeys::F7))
+	{
+		static const float TimePresets[4] = { 8.25f, 12.50f, 16.00f, 21.50f };
+		static const TCHAR* PresetNames[4] = {
+			TEXT("Morgen (08:15)"),
+			TEXT("Wintermittag (12:30)"),
+			TEXT("Daemmerung (16:00)"),
+			TEXT("Nacht (21:30)")
+		};
+		TimePresetIndex = (TimePresetIndex + 1) % 4;
+		SetTimeOfDay(TimePresets[TimePresetIndex]);
+		ShowTimeFeedback(PresetNames[TimePresetIndex], FColor::Yellow);
+	}
+}
+
+void ASektorCDayNightManager::ShowTimeFeedback(const FString& Prefix, FColor Color) const
+{
+	if (!GEngine)
+	{
+		return;
+	}
+	const int32 Hours = FMath::FloorToInt(TimeOfDayHours) % 24;
+	const int32 Minutes = FMath::FloorToInt((TimeOfDayHours - FMath::FloorToFloat(TimeOfDayHours)) * 60.0f) % 60;
+	const TCHAR* LampState = (CurrentNightFactor > 0.05f) ? TEXT("AN") : TEXT("AUS");
+	const int32 LampPct = FMath::RoundToInt(CurrentNightFactor * 100.0f);
+
+	const FString Msg = FString::Printf(
+		TEXT("[Sektor C | %s] %02d:%02d Uhr | Sonne: %+.1f deg | Laternen: %s (%d%%, Pool: %d) | Tempo: %.0fx"),
+		*Prefix, Hours, Minutes, CurrentSunElevationDeg, LampState, LampPct, ActivePoolLightCount, TimeScaleMultiplier);
+
+	GEngine->AddOnScreenDebugMessage(75701, 4.5f, Color, Msg);
+}
+
+float ASektorCDayNightManager::ComputeLampTurnOnOffset(const FVector& Pos)
+{
+	const float Hash = FMath::Frac(FMath::Sin(Pos.X * 0.0129898f + Pos.Y * 0.078233f) * 43758.5453f);
+	return FMath::Abs(Hash) * 0.25f;
+}

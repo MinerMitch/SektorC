@@ -1,0 +1,33 @@
+﻿#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/HUD.h"
+#include "SektorCHUD.generated.h"
+
+class USektorCSurveillanceSubsystem;
+class UTexture2D;
+
+UCLASS()
+class SEKTORC_API ASektorCHUD : public AHUD
+{
+	GENERATED_BODY()
+
+public:
+	ASektorCHUD();
+
+	virtual void DrawHUD() override;
+
+private:
+	void DrawSurveillancePanels(USektorCSurveillanceSubsystem* Sub, UFont* Font, UFont* SmallFont);
+	void DrawMinimap(USektorCSurveillanceSubsystem* Sub, UFont* Font, UFont* SmallFont);
+
+	/** 2048x2048 Noir Minimap texture (/Game/SektorC/UI/T_Minimap_Schlossberg), mapped to [-74000, +74000] cm in X and Y. */
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> MinimapTexture = nullptr;
+
+	/** Smoothly interpolated world half-extent (cm) displayed on the minimap (12000 cm on foot, up to 22000 cm in vehicle). */
+	float CurrentMinimapRadiusCm = 12000.f;
+
+	/** Avoid repeated LoadObject calls if the texture asset is unavailable. */
+	bool bTriedLazyLoadMinimap = false;
+};
