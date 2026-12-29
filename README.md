@@ -1,5 +1,7 @@
 # Sektor C
 
+![Fahrt über die Salzstraße](media/screenshots/01_fahrt_salzstrasse.jpg)
+
 Sektor C ist ein Open-World-Actionspiel in einem dystopischen, abgeriegelten Chemnitz der Gegenwart, das bis ins Leipziger Umland reicht – im Noir-Stil von The Saboteur.
 
 ## Setting und Handlung
@@ -20,6 +22,10 @@ Das Spiel wird mit **Grok** produziert (KI-gestützte Entwicklung über Grok Bot
   - Deutsch: [Game-Design-Dokument](docs/de/01_Game_Design_Document.md), [Weltatlas](docs/de/02_Weltatlas.md), [Satellitenkarte](docs/de/03_Satellitenkarte.md), [Fuhrpark](docs/de/04_Fuhrpark.md), [Waffen & Technik](docs/de/05_Waffen_Technik.md), [NPCs, Gegner & Roboter](docs/de/06_NPCs_Gegner_Roboter.md)
   - Português: [Documento de Design](docs/pt/01_Game_Design_Document.md), [Atlas](docs/pt/02_Weltatlas.md), [Mapa de satélite](docs/pt/03_Satellitenkarte.md), [Frota](docs/pt/04_Fuhrpark.md), [Armas e tecnologia](docs/pt/05_Waffen_Technik.md), [NPCs, inimigos e robôs](docs/pt/06_NPCs_Gegner_Roboter.md)
   - English: [Game Design Document](docs/en/01_Game_Design_Document.md), [World atlas](docs/en/02_Weltatlas.md), [Satellite map](docs/en/03_Satellitenkarte.md), [Fleet](docs/en/04_Fuhrpark.md), [Weapons & tech](docs/en/05_Waffen_Technik.md), [NPCs, enemies & robots](docs/en/06_NPCs_Gegner_Roboter.md)
+
+## Screenshots
+
+In-Engine-Screenshots aus Unreal Engine 5.9 liegen in [`media/screenshots/`](media/screenshots/).
 
 ## Nicht im Repository
 
