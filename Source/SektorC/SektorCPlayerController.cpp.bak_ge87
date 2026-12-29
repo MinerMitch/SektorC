@@ -1,0 +1,470 @@
+﻿#include "SektorCPlayerController.h"
+
+#include "ChaosVehicleMovementComponent.h"
+#include "Engine/LocalPlayer.h"
+#include "EngineUtils.h"
+#include "EnhancedInputComponent.h"
+#include "EnhancedInputSubsystems.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "InputAction.h"
+#include "InputCoreTypes.h"
+#include "InputMappingContext.h"
+#include "Kismet/GameplayStatics.h"
+#include "SektorCSurveillanceSubsystem.h"
+#include "SektorCTraversalComponent.h"
+#include "UObject/ConstructorHelpers.h"
+#include "WheeledVehiclePawn.h"
+
+ASektorCPlayerController::ASektorCPlayerController()
+{
+	static ConstructorHelpers::FObjectFinder<UInputAction> InteractObj(TEXT("/Game/Input/Actions/IA_Interact.IA_Interact"));
+	if (InteractObj.Succeeded())
+	{
+		InteractAction = InteractObj.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UInputAction> SprintObj(TEXT("/Game/Input/Actions/IA_Sprint.IA_Sprint"));
+	if (SprintObj.Succeeded())
+	{
+		SprintAction = SprintObj.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UInputMappingContext> DefaultImcObj(TEXT("/Game/Input/IMC_Default.IMC_Default"));
+	if (DefaultImcObj.Succeeded())
+	{
+		DefaultMappingContext = DefaultImcObj.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UInputMappingContext> MouseLookImcObj(TEXT("/Game/Input/IMC_MouseLook.IMC_MouseLook"));
+	if (MouseLookImcObj.Succeeded())
+	{
+		MouseLookMappingContext = MouseLookImcObj.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UInputMappingContext> VehicleImcObj(TEXT("/Game/VehicleTemplate/Input/IMC_Vehicle_Default.IMC_Vehicle_Default"));
+	if (VehicleImcObj.Succeeded())
+	{
+		VehicleMappingContext = VehicleImcObj.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UInputMappingContext> VehicleMouseLookImcObj(TEXT("/Game/VehicleTemplate/Input/IMC_Vehicle_MouseLook.IMC_Vehicle_MouseLook"));
+	if (VehicleMouseLookImcObj.Succeeded())
+	{
+		VehicleMouseLookMappingContext = VehicleMouseLookImcObj.Object;
+	}
+}
+
+void ASektorCPlayerController::BeginPlay()
+{
+	Super::BeginPlay();
+	ApplyMappingContextsForPawn(GetPawn());
+	EnsureTraversalOnCharacter(GetPawn());
+}
+
+void ASektorCPlayerController::PlayerTick(float DeltaTime)
+{
+	Super::PlayerTick(DeltaTime);
+
+	if (bMicKeyHeld)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+			{
+				Sub->UpdateDirectionalMic(this, DeltaTime);
+			}
+		}
+	}
+}
+
+void ASektorCPlayerController::SetupInputComponent()
+{
+	Super::SetupInputComponent();
+
+	if (UEnhancedInputComponent* EIC = Cast<UEnhancedInputComponent>(InputComponent))
+	{
+		if (InteractAction)
+		{
+			EIC->BindAction(InteractAction, ETriggerEvent::Started, this, &ASektorCPlayerController::HandleInteract);
+		}
+		if (SprintAction)
+		{
+			EIC->BindAction(SprintAction, ETriggerEvent::Started, this, &ASektorCPlayerController::HandleSprintStart);
+			EIC->BindAction(SprintAction, ETriggerEvent::Completed, this, &ASektorCPlayerController::HandleSprintStop);
+			EIC->BindAction(SprintAction, ETriggerEvent::Canceled, this, &ASektorCPlayerController::HandleSprintStop);
+		}
+	}
+
+	if (InputComponent)
+	{
+		InputComponent->BindKey(EKeys::E, IE_Pressed, this, &ASektorCPlayerController::HandleInteract);
+		InputComponent->BindKey(EKeys::LeftShift, IE_Pressed, this, &ASektorCPlayerController::HandleSprintStart);
+		InputComponent->BindKey(EKeys::LeftShift, IE_Released, this, &ASektorCPlayerController::HandleSprintStop);
+
+		// Traversal bindings (non-consuming so SpaceBar still jumps normally when on foot!)
+		FInputKeyBinding& GrabBind = InputComponent->BindKey(EKeys::F, IE_Pressed, this, &ASektorCPlayerController::HandleGrab);
+		GrabBind.bConsumeInput = false;
+
+		FInputKeyBinding& SpaceBind = InputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ASektorCPlayerController::HandleSpace);
+		SpaceBind.bConsumeInput = false;
+
+		FInputKeyBinding& CReleaseBind = InputComponent->BindKey(EKeys::C, IE_Pressed, this, &ASektorCPlayerController::HandleReleaseOrDive);
+		CReleaseBind.bConsumeInput = false;
+
+		FInputKeyBinding& CtrlReleaseBind = InputComponent->BindKey(EKeys::LeftControl, IE_Pressed, this, &ASektorCPlayerController::HandleReleaseOrDive);
+		CtrlReleaseBind.bConsumeInput = false;
+
+		// Shadow Protocol & Spitzel/Blockwarte bindings (non-consuming)
+		FInputKeyBinding& QBind = InputComponent->BindKey(EKeys::Q, IE_Pressed, this, &ASektorCPlayerController::HandleShadowProtocolToggle);
+		QBind.bConsumeInput = false;
+
+		FInputKeyBinding& TBind = InputComponent->BindKey(EKeys::T, IE_Pressed, this, &ASektorCPlayerController::HandleShadowProtocolHack);
+		TBind.bConsumeInput = false;
+
+		FInputKeyBinding& GBind = InputComponent->BindKey(EKeys::G, IE_Pressed, this, &ASektorCPlayerController::HandleDeployFalseTrail);
+		GBind.bConsumeInput = false;
+
+		FInputKeyBinding& RStartBind = InputComponent->BindKey(EKeys::R, IE_Pressed, this, &ASektorCPlayerController::HandleDirectionalMicStart);
+		RStartBind.bConsumeInput = false;
+		FInputKeyBinding& RStopBind = InputComponent->BindKey(EKeys::R, IE_Released, this, &ASektorCPlayerController::HandleDirectionalMicStop);
+		RStopBind.bConsumeInput = false;
+
+		FInputKeyBinding& RmbStartBind = InputComponent->BindKey(EKeys::RightMouseButton, IE_Pressed, this, &ASektorCPlayerController::HandleDirectionalMicStart);
+		RmbStartBind.bConsumeInput = false;
+		FInputKeyBinding& RmbStopBind = InputComponent->BindKey(EKeys::RightMouseButton, IE_Released, this, &ASektorCPlayerController::HandleDirectionalMicStop);
+		RmbStopBind.bConsumeInput = false;
+	}
+}
+
+void ASektorCPlayerController::OnPossess(APawn* InPawn)
+{
+	Super::OnPossess(InPawn);
+	ApplyMappingContextsForPawn(InPawn);
+	EnsureTraversalOnCharacter(InPawn);
+}
+
+void ASektorCPlayerController::EnsureTraversalOnCharacter(APawn* InPawn)
+{
+	ACharacter* Char = Cast<ACharacter>(InPawn);
+	if (!Char)
+	{
+		if (ActiveTraversal.IsValid())
+		{
+			ActiveTraversal->ForceExitTraversal();
+		}
+		ActiveTraversal.Reset();
+		return;
+	}
+
+	USektorCTraversalComponent* Traversal = Char->FindComponentByClass<USektorCTraversalComponent>();
+	if (!Traversal)
+	{
+		Traversal = NewObject<USektorCTraversalComponent>(Char, TEXT("SektorCTraversalComponent"));
+		if (Traversal)
+		{
+			Traversal->RegisterComponent();
+		}
+	}
+	ActiveTraversal = Traversal;
+}
+
+void ASektorCPlayerController::ApplyMappingContextsForPawn(APawn* InPawn)
+{
+	ULocalPlayer* LP = GetLocalPlayer();
+	if (!LP || !InPawn)
+	{
+		return;
+	}
+
+	UEnhancedInputLocalPlayerSubsystem* Subsystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(LP);
+	if (!Subsystem)
+	{
+		return;
+	}
+
+	if (Cast<AWheeledVehiclePawn>(InPawn))
+	{
+		if (DefaultMappingContext)
+		{
+			Subsystem->RemoveMappingContext(DefaultMappingContext);
+		}
+		if (MouseLookMappingContext)
+		{
+			Subsystem->RemoveMappingContext(MouseLookMappingContext);
+		}
+		if (VehicleMappingContext && !Subsystem->HasMappingContext(VehicleMappingContext))
+		{
+			Subsystem->AddMappingContext(VehicleMappingContext, 0);
+		}
+		if (VehicleMouseLookMappingContext && !Subsystem->HasMappingContext(VehicleMouseLookMappingContext))
+		{
+			Subsystem->AddMappingContext(VehicleMouseLookMappingContext, 0);
+		}
+	}
+	else
+	{
+		if (VehicleMappingContext)
+		{
+			Subsystem->RemoveMappingContext(VehicleMappingContext);
+		}
+		if (VehicleMouseLookMappingContext)
+		{
+			Subsystem->RemoveMappingContext(VehicleMouseLookMappingContext);
+		}
+		if (DefaultMappingContext && !Subsystem->HasMappingContext(DefaultMappingContext))
+		{
+			Subsystem->AddMappingContext(DefaultMappingContext, 0);
+		}
+		if (MouseLookMappingContext && !Subsystem->HasMappingContext(MouseLookMappingContext))
+		{
+			Subsystem->AddMappingContext(MouseLookMappingContext, 0);
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleGrab()
+{
+	if (ActiveTraversal.IsValid())
+	{
+		ActiveTraversal->OnGrabPressed();
+	}
+}
+
+void ASektorCPlayerController::HandleSpace()
+{
+	if (ActiveTraversal.IsValid())
+	{
+		ActiveTraversal->OnSpacePressed();
+	}
+}
+
+void ASektorCPlayerController::HandleReleaseOrDive()
+{
+	if (ActiveTraversal.IsValid())
+	{
+		ActiveTraversal->OnReleaseOrDivePressed();
+	}
+}
+
+void ASektorCPlayerController::HandleShadowProtocolToggle()
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+		{
+			Sub->ToggleShadowProtocolOverlay();
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleShadowProtocolHack()
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+		{
+			Sub->TriggerShadowProtocolHack(this);
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleDeployFalseTrail()
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+		{
+			Sub->DeployFalseTrail(this);
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleDirectionalMicStart()
+{
+	bMicKeyHeld = true;
+	if (UWorld* World = GetWorld())
+	{
+		if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+		{
+			Sub->SetDirectionalMicActive(true);
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleDirectionalMicStop()
+{
+	bMicKeyHeld = false;
+	if (UWorld* World = GetWorld())
+	{
+		if (USektorCSurveillanceSubsystem* Sub = World->GetSubsystem<USektorCSurveillanceSubsystem>())
+		{
+			Sub->SetDirectionalMicActive(false);
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleInteract()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	const double Now = World->GetTimeSeconds();
+	if (Now - LastInteractTime < 0.3)
+	{
+		return;
+	}
+	LastInteractTime = Now;
+
+	APawn* CurrentPawn = GetPawn();
+	if (!CurrentPawn)
+	{
+		return;
+	}
+
+	// Currently inside a vehicle -> exit
+	if (AWheeledVehiclePawn* Vehicle = Cast<AWheeledVehiclePawn>(CurrentPawn))
+	{
+		if (UChaosVehicleMovementComponent* MoveComp = Vehicle->GetVehicleMovementComponent())
+		{
+			MoveComp->SetThrottleInput(0.f);
+			MoveComp->SetSteeringInput(0.f);
+			MoveComp->SetHandbrakeInput(true);
+		}
+
+		ACharacter* Char = SavedCharacter.Get();
+		if (!Char)
+		{
+			Char = Cast<ACharacter>(UGameplayStatics::GetActorOfClass(World, ACharacter::StaticClass()));
+		}
+		if (!Char)
+		{
+			return;
+		}
+
+		const FVector VehLoc = Vehicle->GetActorLocation();
+		const FVector VehRight = Vehicle->GetActorRightVector();
+		const FVector Candidates[3] = {
+			VehLoc - VehRight * 200.f + FVector(0.f, 0.f, 90.f),
+			VehLoc + VehRight * 200.f + FVector(0.f, 0.f, 90.f),
+			VehLoc + FVector(0.f, 0.f, 220.f)
+		};
+
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(SektorCVehicleExit), false);
+		QueryParams.AddIgnoredActor(Vehicle);
+		QueryParams.AddIgnoredActor(Char);
+
+		FVector ExitLoc = Candidates[2];
+		for (int32 i = 0; i < 3; ++i)
+		{
+			const bool bBlocked = World->OverlapBlockingTestByChannel(
+				Candidates[i],
+				FQuat::Identity,
+				ECC_Pawn,
+				FCollisionShape::MakeCapsule(34.f, 88.f),
+				QueryParams);
+			if (!bBlocked)
+			{
+				ExitLoc = Candidates[i];
+				break;
+			}
+		}
+
+		Char->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+		Char->SetActorLocationAndRotation(
+			ExitLoc,
+			FRotator(0.f, Vehicle->GetActorRotation().Yaw, 0.f),
+			false,
+			nullptr,
+			ETeleportType::TeleportPhysics);
+		Char->SetActorHiddenInGame(false);
+		Char->SetActorEnableCollision(true);
+
+		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+		{
+			CMC->SetMovementMode(MOVE_Walking);
+		}
+
+		Possess(Char);
+		SetViewTargetWithBlend(Char, 0.2f);
+		return;
+	}
+
+	// Currently on foot -> enter nearest vehicle within radius
+	if (ACharacter* Char = Cast<ACharacter>(CurrentPawn))
+	{
+		AWheeledVehiclePawn* NearestVehicle = nullptr;
+		float BestDistSq = VehicleEnterRadius * VehicleEnterRadius;
+		const FVector CharLoc = Char->GetActorLocation();
+
+		for (TActorIterator<AWheeledVehiclePawn> It(World); It; ++It)
+		{
+			AWheeledVehiclePawn* Veh = *It;
+			if (!IsValid(Veh))
+			{
+				continue;
+			}
+			const float DistSq = FVector::DistSquared(CharLoc, Veh->GetActorLocation());
+			if (DistSq < BestDistSq)
+			{
+				BestDistSq = DistSq;
+				NearestVehicle = Veh;
+			}
+		}
+
+		if (!NearestVehicle)
+		{
+			return;
+		}
+
+		// Pause traversal cleanly before entering vehicle
+		if (ActiveTraversal.IsValid())
+		{
+			ActiveTraversal->ForceExitTraversal();
+		}
+
+		SavedCharacter = Char;
+
+		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+		{
+			CMC->StopMovementImmediately();
+			CMC->DisableMovement();
+		}
+		Char->SetActorEnableCollision(false);
+		Char->SetActorHiddenInGame(true);
+		Char->AttachToActor(NearestVehicle, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+
+		if (UChaosVehicleMovementComponent* MoveComp = NearestVehicle->GetVehicleMovementComponent())
+		{
+			MoveComp->SetHandbrakeInput(false);
+		}
+
+		Possess(NearestVehicle);
+		SetViewTargetWithBlend(NearestVehicle, 0.2f);
+	}
+}
+
+void ASektorCPlayerController::HandleSprintStart()
+{
+	if (ACharacter* Char = Cast<ACharacter>(GetPawn()))
+	{
+		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+		{
+			CMC->MaxWalkSpeed = SprintSpeed;
+		}
+	}
+}
+
+void ASektorCPlayerController::HandleSprintStop()
+{
+	if (ACharacter* Char = Cast<ACharacter>(GetPawn()))
+	{
+		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+		{
+			CMC->MaxWalkSpeed = WalkSpeed;
+		}
+	}
+}

@@ -1,0 +1,5 @@
+s = open("D:/SektorC/Scripts/ge132/apply_ge132.py", "r", encoding="utf-8").read()
+s = s.replace("sm.post_edit_change()", "sm.modify()")
+s = s.replace("dst.post_edit_change()", "dst.modify()")
+open("D:/SektorC/Scripts/ge132/apply_ge132.py", "w", encoding="utf-8").write(s)
+print("FIXED")

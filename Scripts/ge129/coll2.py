@@ -1,0 +1,28 @@
+import unreal
+eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+for a in eas.get_all_level_actors():
+    if a.get_actor_label() in ("BP_SektorC_Offroad_Salzstrasse37",):
+        print("=====", a.get_actor_label(), a.get_actor_location(), a.get_actor_rotation())
+        for c in a.get_components_by_class(unreal.PrimitiveComponent):
+            if isinstance(c, unreal.StaticMeshComponent) and c.static_mesh and "Matinee" not in c.static_mesh.get_name():
+                sm = c.static_mesh
+                b = sm.get_bounds()
+                print("  ", c.get_name(), sm.get_name(), "coll", c.get_collision_enabled(), c.get_collision_profile_name(), "rel", c.get_editor_property("relative_location"), c.get_editor_property("relative_rotation"), "scale", c.get_editor_property("relative_scale3d"), "meshbounds org", b.origin, "ext", b.box_extent, "attach", c.get_attach_parent().get_name() if c.get_attach_parent() else None, "attachSocket", c.get_attach_socket_name(), "world", c.get_world_location())
+                bs = sm.get_editor_property("body_setup")
+                if bs:
+                    ag = bs.get_editor_property("agg_geom")
+                    print("      agg sph", len(ag.get_editor_property("sphere_elems")), "box", len(ag.get_editor_property("box_elems")), "sphyl", len(ag.get_editor_property("sphyl_elems")), "convex", len(ag.get_editor_property("convex_elems")), "trace", bs.get_editor_property("collision_trace_flag"))
+                    for bx in ag.get_editor_property("box_elems"):
+                        print("      box", bx.get_editor_property("center"), bx.get_editor_property("x"), bx.get_editor_property("y"), bx.get_editor_property("z"))
+                    for cv in ag.get_editor_property("convex_elems"):
+                        try:
+                            vd = cv.get_editor_property("vertex_data")
+                            zs = [v.z for v in vd]; xs=[v.x for v in vd]; ys=[v.y for v in vd]
+                            print("      convex verts", len(vd), "x", min(xs), max(xs), "y", min(ys), max(ys), "z", min(zs), max(zs))
+                        except Exception as e: print("convex", e)
+        m = a.get_component_by_class(unreal.SkeletalMeshComponent)
+        sk = m.get_skeletal_mesh_asset()
+        pa = sk.get_editor_property("physics_asset")
+        print("   skm", sk.get_name(), "physasset", pa.get_path_name() if pa else None)
+        b = sk.get_bounds(); print("   skm bounds", b.origin, b.box_extent)
+        print("   mesh coll", m.get_collision_enabled(), m.get_collision_profile_name())

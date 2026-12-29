@@ -1,0 +1,77 @@
+﻿#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/PlayerController.h"
+#include "SektorCPlayerController.generated.h"
+
+class UInputAction;
+class UInputMappingContext;
+class ACharacter;
+class USektorCTraversalComponent;
+
+UCLASS()
+class SEKTORC_API ASektorCPlayerController : public APlayerController
+{
+	GENERATED_BODY()
+
+public:
+	ASektorCPlayerController();
+
+	USektorCTraversalComponent* GetTraversalComponent() const { return ActiveTraversal.Get(); }
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void SetupInputComponent() override;
+	virtual void OnPossess(APawn* InPawn) override;
+	virtual void PlayerTick(float DeltaTime) override;
+
+	void ApplyMappingContextsForPawn(APawn* InPawn);
+	void EnsureTraversalOnCharacter(APawn* InPawn);
+
+	void HandleInteract();
+	void HandleSprintStart();
+	void HandleSprintStop();
+	void HandleGrab();
+	void HandleSpace();
+	void HandleReleaseOrDive();
+
+	// Shadow Protocol & Informant Stealth handlers
+	void HandleShadowProtocolToggle();
+	void HandleShadowProtocolHack();
+	void HandleDeployFalseTrail();
+	void HandleDirectionalMicStart();
+	void HandleDirectionalMicStop();
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> InteractAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputAction> SprintAction;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputMappingContext> DefaultMappingContext;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputMappingContext> MouseLookMappingContext;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputMappingContext> VehicleMappingContext;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Input")
+	TObjectPtr<UInputMappingContext> VehicleMouseLookMappingContext;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Movement")
+	float WalkSpeed = 500.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Movement")
+	float SprintSpeed = 850.f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Vehicle")
+	float VehicleEnterRadius = 500.f;
+
+private:
+	TWeakObjectPtr<ACharacter> SavedCharacter;
+	TWeakObjectPtr<USektorCTraversalComponent> ActiveTraversal;
+	double LastInteractTime = -10.0;
+	bool bMicKeyHeld = false;
+};
